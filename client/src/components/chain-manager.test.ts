@@ -37,7 +37,7 @@ describe('chain manager', () => {
   it('calls only keys that exist in every locale', () => {
     expect(usedKeys.length).toBeGreaterThan(5)
     expect(usedKeys).toContain('chains.title')
-    expect(locales.length).toBeGreaterThan(50)
+    expect(locales.slice().sort()).toEqual(['en', 'ta'])
 
     for (const name of locales) {
       const dictionary = locale(name)

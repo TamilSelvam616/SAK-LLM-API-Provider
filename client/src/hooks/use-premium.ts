@@ -1,6 +1,3 @@
-import { useQuery } from '@tanstack/react-query'
-import { apiFetch } from '@/lib/api'
-
 export interface LicenseStatus {
   valid: boolean
   plan: 'annual' | 'lifetime' | null
@@ -28,13 +25,10 @@ export interface PremiumStatus {
 }
 
 export function usePremium() {
-  const query = useQuery<PremiumStatus>({
-    queryKey: ['premium'],
-    queryFn: () => apiFetch('/api/premium'),
-  })
-
   return {
-    ...query,
-    licensed: Boolean(query.data?.hasKey && query.data.license?.valid),
+    data: null as PremiumStatus | null,
+    isLoading: false,
+    isError: false,
+    licensed: true,
   }
 }

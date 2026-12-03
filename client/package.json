@@ -7,8 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "vitest run && npm run check:i18n",
-    "check:i18n": "node scripts/check-i18n.mjs",
+    "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {

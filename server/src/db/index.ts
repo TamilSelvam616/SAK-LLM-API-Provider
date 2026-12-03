@@ -12,7 +12,7 @@ import type { Db, DbFactory } from './types.js';
 export type { Db, DbFactory } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.resolve(__dirname, '../../data/freeapi.db');
+const DB_PATH = path.resolve(__dirname, '../../data/sak-llm-apis.db');
 const runtimeRequire = createRequire(import.meta.url);
 
 let db: Db;
