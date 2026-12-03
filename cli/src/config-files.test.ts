@@ -1,0 +1,582 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parse } from 'jsonc-parser';
+import { afterEach, describe, expect, it } from 'vitest';
+import { applyGeneratedFile, applyGeneratedFiles, renderFile } from './config-files.js';
+
+const temporary: string[] = [];
+
+afterEach(() => {
+  for (const directory of temporary.splice(0)) {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+describe('safe config writes', () => {
+  it('writes a fresh env file without a leading blank line', () => {
+    const rendered = renderFile({ path: '/unused', format: 'env', content: 'SAK_LLM_API_KEY=k\n' }, '');
+    expect(rendered).toBe('SAK_LLM_API_KEY=k\n');
+    expect(renderFile({ path: '/unused', format: 'env', content: 'SAK_LLM_API_KEY=k\n' }, rendered)).toBe(rendered);
+  });
+
+  it('appends a new env key without leaving a blank line before it', () => {
+    const merged = renderFile(
+      { path: '/unused/.env', format: 'env', content: 'SAK_LLM_API_KEY=k\n' },
+      'DEEPSEEK_API_KEY=sk-keep\n',
+    );
+    expect(merged).toBe('DEEPSEEK_API_KEY=sk-keep\nSAK_LLM_API_KEY=k\n');
+  });
+
+  it('merges keyed JSON arrays per owner instead of replacing them (ZCode)', () => {
+    const existing = JSON.stringify({
+      schemaVersion: 1,
+      config: {
+        providerConfigRules: { providerRules: [
+          { providerId: 'local', providerName: 'Mine' },
+          { providerId: 'sak-llm-apis', providerName: 'Old' },
+        ] },
+        modelConfigRules: {
+          providerModelRules: [{ providerId: 'local', modelId: 'm' }, { providerId: 'sak-llm-apis', modelId: 'gone' }],
+          manualProviderModelRules: [{ providerId: 'sak-llm-apis', modelId: 'fast' }, { providerId: 'local', modelId: 'x' }],
+        },
+        providerOrder: ['local', 'sak-llm-apis'],
+      },
+    }, null, 2);
+    const file = {
+      path: '/unused/provider_config.json',
+      format: 'json' as const,
+      arrays: {
+        'config.providerConfigRules.providerRules': { ownedBy: { providerId: 'sak-llm-apis' } },
+        'config.modelConfigRules.providerModelRules': { ownedBy: { providerId: 'sak-llm-apis' } },
+        'config.modelConfigRules.manualProviderModelRules': { ownedBy: { providerId: 'sak-llm-apis' } },
+        'config.providerOrder': { union: true as const },
+      },
+      value: {
+        config: {
+          providerConfigRules: { providerRules: [{ providerId: 'sak-llm-apis', providerName: "SAK LLM API's" }] },
+          modelConfigRules: {
+            providerModelRules: [{ providerId: 'sak-llm-apis', modelId: 'fast' }],
+            manualProviderModelRules: [],
+          },
+          providerOrder: ['sak-llm-apis'],
+        },
+      },
+    };
+    const once = renderFile(file, existing);
+    const merged = parse(once).config;
+    expect(merged.providerConfigRules.providerRules).toEqual([
+      { providerId: 'local', providerName: 'Mine' },
+      { providerId: 'sak-llm-apis', providerName: "SAK LLM API's" },
+    ]);
+    expect(merged.modelConfigRules.providerModelRules).toEqual([
+      { providerId: 'local', modelId: 'm' },
+      { providerId: 'sak-llm-apis', modelId: 'fast' },
+    ]);
+    expect(merged.modelConfigRules.manualProviderModelRules).toEqual([{ providerId: 'local', modelId: 'x' }]);
+    expect(merged.providerOrder).toEqual(['local', 'sak-llm-apis']);
+    expect(renderFile(file, once)).toBe(once);
+  });
+
+  it('renders a fresh Continue config idempotently', () => {
+    const generated = [
+      '# sak-llm-apis:start',
+      "name: SAK LLM API's",
+      'version: 1.0.0',
+      'schema: v1',
+      'models:',
+      "  - name: SAK LLM API's",
+      '    provider: openai',
+      '    model: coder',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    });
+    const second = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, first);
+    expect(second).toBe(first);
+    expect(first).not.toContain('sak-llm-apis:start');
+    expect(first.match(/^models:$/gm)).toHaveLength(1);
+  });
+
+  it('deep-merges JSONC and retains inline and leading comments', () => {
+    const existing = [
+      '// user configuration',
+      '{',
+      '  // keep the chosen theme',
+      '  "theme": "dark",',
+      '  "provider": {',
+      '    /* keep the unrelated provider */',
+      '    "other": true,',
+      '  },',
+      '}',
+      '',
+    ].join('\n');
+    const rendered = renderFile({
+      path: '/unused',
+      format: 'json',
+      value: { provider: { sak-llm-apis: true } },
+    }, existing);
+    expect(rendered).toContain('// user configuration');
+    expect(rendered).toContain('// keep the chosen theme');
+    expect(rendered).toContain('/* keep the unrelated provider */');
+    expect(parse(rendered)).toEqual({
+      theme: 'dark',
+      provider: { other: true, sak-llm-apis: true },
+    });
+  });
+
+  it('merges Continue into an existing config without replacing other models', () => {
+    const existing = [
+      '# personal config',
+      'name: Personal',
+      'version: 2.0.0',
+      'schema: v1',
+      'models:',
+      '  - name: Existing',
+      '    provider: ollama',
+      '    model: qwen',
+      'rules:',
+      '  - Keep this rule',
+      '',
+    ].join('\n');
+    const generated = [
+      '# sak-llm-apis:start',
+      "name: SAK LLM API's",
+      'version: 1.0.0',
+      'schema: v1',
+      'models:',
+      "  - name: SAK LLM API's",
+      '    provider: openai',
+      '    model: coder',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, existing);
+    const second = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, first);
+    expect(second).toBe(first);
+    expect(first).toContain('# personal config');
+    expect(first).toContain('name: Personal');
+    expect(first).toContain('  - name: Existing');
+    expect(first).toContain("  - name: SAK LLM API's");
+    expect(first).toContain('rules:\n  - Keep this rule');
+    expect(first.match(/^models:$/gm)).toHaveLength(1);
+  });
+
+  it('upgrades a previously marked Continue block without leaving duplicate keys', () => {
+    const existing = [
+      'name: Personal',
+      'version: 2.0.0',
+      'schema: v1',
+      'models:',
+      '  - name: Existing',
+      '    provider: ollama',
+      '    model: qwen',
+      '# sak-llm-apis:start',
+      'models:',
+      "  - name: SAK LLM API's",
+      '    provider: openai',
+      '    model: old',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const generated = [
+      '# sak-llm-apis:start',
+      "name: SAK LLM API's",
+      'version: 1.0.0',
+      'schema: v1',
+      'models:',
+      "  - name: SAK LLM API's",
+      '    provider: openai',
+      '    model: current',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const rendered = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, existing);
+    expect(rendered.match(/^name:/gm)).toHaveLength(1);
+    expect(rendered.match(/^version:/gm)).toHaveLength(1);
+    expect(rendered.match(/^schema:/gm)).toHaveLength(1);
+    expect(rendered.match(/^models:/gm)).toHaveLength(1);
+    expect(rendered).toContain('  - name: Existing');
+    expect(rendered).toContain('    model: current');
+    expect(rendered).not.toContain('    model: old');
+  });
+
+  it('replaces generated YAML scalar keys without creating duplicates', () => {
+    const existing = '# user config\nGOOSE_PROVIDER: old\nGOOSE_MODEL: old\nkeep: true\n';
+    const generated = [
+      '# sak-llm-apis:start',
+      'GOOSE_PROVIDER: sak-llm-apis',
+      'GOOSE_MODEL: coder',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, existing);
+    const second = renderFile({
+      path: '/unused',
+      format: 'yaml',
+      content: generated,
+    }, first);
+    expect(second).toBe(first);
+    expect(first).toContain('# user config');
+    expect(first).toContain('keep: true');
+    expect(first.match(/^GOOSE_PROVIDER:/gm)).toHaveLength(1);
+    expect(first.match(/^GOOSE_MODEL:/gm)).toHaveLength(1);
+  });
+
+  it('deep-merges structured YAML and retains sibling routes and comments', () => {
+    // DeepSeek Harness keeps every provider under one `llm-pi-ai.providers`
+    // dict. The marked-block YAML merge removes whole top-level keys it
+    // re-emits, which here would delete the user's other providers; the
+    // structured merge must touch only the path it sets.
+    const existing = [
+      '# my settings',
+      'llm-pi-ai:',
+      '  providers:',
+      '    anthropic:',
+      '      # keep me',
+      '      apiKeyEnv: ANTHROPIC_API_KEY',
+      '    sak-llm-apis:',
+      '      baseURL: http://old:1/v1',
+      '      models:',
+      '        - id: stale',
+      'agent-default-model:',
+      '  provider: anthropic',
+      '  model: claude-sonnet-4-5',
+      '  reasoningEffort: high',
+      'other: { a: 1 }',
+      '',
+    ].join('\n');
+    const file = {
+      path: '/tmp/settings.yaml',
+      format: 'yaml' as const,
+      value: {
+        'llm-pi-ai': {
+          providers: {
+            sak-llm-apis: {
+              baseURL: 'http://localhost:3001/v1',
+              models: [{ id: 'auto' }],
+            },
+          },
+        },
+        'agent-default-model': {
+          provider: 'sak-llm-apis',
+          model: 'auto',
+          reasoningEffort: undefined,
+        },
+      },
+    };
+    const once = renderFile(file, existing);
+    expect(once).toContain('# my settings');
+    expect(once).toContain('# keep me');
+    expect(once).toContain('apiKeyEnv: ANTHROPIC_API_KEY');
+    expect(once).toContain('baseURL: http://localhost:3001/v1');
+    expect(once).not.toContain('http://old:1/v1');
+    expect(once).not.toContain('stale');
+    expect(once).toContain('provider: sak-llm-apis');
+    expect(once).not.toContain('reasoningEffort');
+    expect(once).toContain('other: { a: 1 }');
+    expect(renderFile(file, once)).toBe(once);
+  });
+
+  it('renders structured YAML from an empty or comment-only document', () => {
+    const file = {
+      path: '/tmp/settings.yaml',
+      format: 'yaml' as const,
+      value: { a: { b: [1, 2] }, c: undefined },
+    };
+    expect(renderFile(file, '')).toBe('a:\n  b:\n    - 1\n    - 2\n');
+    expect(renderFile(file, '# only a comment\n')).toContain('a:\n  b:\n    - 1\n    - 2\n');
+  });
+
+  it('refuses to merge structured YAML into a document it cannot parse', () => {
+    const file = {
+      path: '/tmp/settings.yaml',
+      format: 'yaml' as const,
+      value: { a: 1 },
+    };
+    expect(() => renderFile(file, 'a: [1, 2\n')).toThrow(/cannot be parsed/);
+    expect(() => renderFile(file, '- just\n- a list\n')).toThrow(/not a mapping/);
+  });
+
+  it('replaces conflicting Codex TOML settings and retains unrelated tables', () => {
+    const existing = [
+      '# personal config',
+      'model = "old"',
+      'model_provider = "old"',
+      '',
+      '[model_providers.sak-llm-apis]',
+      'name = "Old"',
+      'base_url = "https://old.invalid/v1"',
+      '',
+      '[mcp_servers.personal]',
+      'command = "keep-me"',
+      '',
+    ].join('\n');
+    const generated = [
+      '# sak-llm-apis:start',
+      'model = "coder"',
+      'model_provider = "sak-llm-apis"',
+      '',
+      '[model_providers.sak-llm-apis]',
+      'name = "SAK LLM API\'s"',
+      'base_url = "http://localhost:3000/v1"',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'toml',
+      content: generated,
+    }, existing);
+    const second = renderFile({
+      path: '/unused',
+      format: 'toml',
+      content: generated,
+    }, first);
+    expect(second).toBe(first);
+    expect(first).toContain('# personal config');
+    expect(first).toContain('[mcp_servers.personal]\ncommand = "keep-me"');
+    expect(first.match(/^model =/gm)).toHaveLength(1);
+    expect(first.match(/^\[model_providers\.sak-llm-apis\]$/gm)).toHaveLength(1);
+  });
+
+  it('keeps generated root TOML keys in the root region when the file ends in a table', () => {
+    const existing = [
+      '# personal config',
+      'sandbox_mode = "workspace-write"',
+      '',
+      '[mcp_servers.personal]',
+      'command = "keep-me"',
+      'args = ["--serve"]',
+      '',
+    ].join('\n');
+    const generated = [
+      '# sak-llm-apis:start',
+      'model = "coder"',
+      'model_provider = "sak-llm-apis"',
+      '',
+      '[model_providers.sak-llm-apis]',
+      'name = "SAK LLM API\'s"',
+      'base_url = "http://localhost:3000/v1"',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'toml',
+      content: generated,
+    }, existing);
+    const second = renderFile({
+      path: '/unused',
+      format: 'toml',
+      content: generated,
+    }, first);
+    expect(second).toBe(first);
+
+    // Root-level keys must appear BEFORE the first table header, otherwise
+    // TOML assigns them to that table.
+    const lines = first.split('\n');
+    const firstHeader = lines.findIndex(line => /^\[[^\]]+\]$/.test(line));
+    const modelLine = lines.findIndex(line => line === 'model = "coder"');
+    const providerLine = lines.findIndex(line => line === 'model_provider = "sak-llm-apis"');
+    expect(firstHeader).toBeGreaterThan(-1);
+    expect(modelLine).toBeGreaterThan(-1);
+    expect(modelLine).toBeLessThan(firstHeader);
+    expect(providerLine).toBeGreaterThan(-1);
+    expect(providerLine).toBeLessThan(firstHeader);
+    expect(first).toContain('sandbox_mode = "workspace-write"');
+    expect(first).toContain('[mcp_servers.personal]\ncommand = "keep-me"\nargs = ["--serve"]');
+    expect(first).toContain('[model_providers.sak-llm-apis]');
+  });
+
+  it('only strips root TOML keys that the generated root region sets', () => {
+    const existing = [
+      'name = "my personal codex"',
+      'model = "old"',
+      '',
+      '[mcp_servers.personal]',
+      'command = "keep-me"',
+      '',
+    ].join('\n');
+    const generated = [
+      '# sak-llm-apis:start',
+      'model = "coder"',
+      '',
+      '[model_providers.sak-llm-apis]',
+      'name = "SAK LLM API\'s"',
+      '# sak-llm-apis:end',
+      '',
+    ].join('\n');
+    const first = renderFile({
+      path: '/unused',
+      format: 'toml',
+      content: generated,
+    }, existing);
+    // The generated TABLE sets `name`, but the user's ROOT-level `name` is a
+    // different key and must survive.
+    expect(first).toContain('name = "my personal codex"');
+    expect(first.match(/^model =/gm)).toHaveLength(1);
+    expect(first).toContain('model = "coder"');
+  });
+
+  it('does not write any file when a later file in the batch fails to merge', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sak-llm-apis-cli-'));
+    temporary.push(directory);
+    const good = path.join(directory, 'good.json');
+    const bad = path.join(directory, 'bad.json');
+    fs.writeFileSync(bad, '{ this is not json');
+    expect(() => applyGeneratedFiles([
+      { path: good, format: 'json', value: { enabled: true } },
+      { path: bad, format: 'json', value: { enabled: true } },
+    ], false)).toThrow('cannot be parsed safely');
+    expect(fs.existsSync(good)).toBe(false);
+    expect(fs.readFileSync(bad, 'utf8')).toBe('{ this is not json');
+  });
+
+  it('merges an AtomCode config: root key above existing tables, other providers kept', () => {
+    // A user with a DeepSeek provider already configured runs setup-atomcode:
+    // `default_provider` must land in the root region (a key appended after
+    // `[providers.deepseek]` would become that table's key), the deepseek
+    // table must survive, and a stale `[providers.sak-llm-apis]` is replaced.
+    const existing = [
+      'default_provider = "deepseek"',
+      'auto_update = true',
+      '',
+      '[providers.deepseek]',
+      'type = "openai"',
+      'api_key = "sk-keep"',
+      'model = "deepseek-chat"',
+      '',
+      '[providers.sak-llm-apis]',
+      'type = "openai"',
+      'model = "stale-model"',
+      '',
+    ].join('\n');
+    const generated = [
+      'default_provider = "sak-llm-apis"',
+      '',
+      '[providers.sak-llm-apis]',
+      'type = "openai"',
+      'base_url = "http://localhost:3000/v1"',
+      'api_key = "sak-llm-apis-test-key"',
+      'model = "fast-coder"',
+      'context_window = 131072',
+    ].join('\n');
+    const merged = renderFile({ path: '/unused', format: 'toml', content: generated }, existing);
+    const lines = merged.split('\n');
+    const firstTable = lines.findIndex(line => line.startsWith('['));
+    expect(lines.slice(0, firstTable)).toContain('default_provider = "sak-llm-apis"');
+    expect(lines.slice(0, firstTable)).toContain('auto_update = true');
+    expect(merged.match(/^default_provider =/gm)).toHaveLength(1);
+    expect(merged).toContain('[providers.deepseek]\ntype = "openai"\napi_key = "sk-keep"');
+    expect(merged.match(/^\[providers\.sak-llm-apis\]$/gm)).toHaveLength(1);
+    expect(merged).not.toContain('stale-model');
+    expect(merged).toContain('context_window = 131072');
+    expect(renderFile({ path: '/unused', format: 'toml', content: generated }, merged)).toBe(merged);
+  });
+
+  it('merges a Reasonix config: replaces only the [[providers]] entry with the same name', () => {
+    // Reasonix keeps every endpoint as a `[[providers]]` array entry. A rerun
+    // must swap the stale sak-llm-apis entry (and its sub-table) for the new one
+    // and leave the deepseek entry, the [desktop] table and root keys alone.
+    const existing = [
+      'config_version = 1',
+      'default_model = "deepseek/deepseek-flash"',
+      '',
+      '[desktop]',
+      'provider_access = ["deepseek"]',
+      '',
+      '[[providers]]',
+      'name        = "deepseek"',
+      'kind        = "openai"',
+      'api_key_env = "DEEPSEEK_API_KEY"',
+      '',
+      '[[providers]]',
+      "name = 'sak-llm-apis'",
+      'base_url = "http://stale:9/v1"',
+      '',
+      '[providers.model_overrides]',
+      'stale = { context_window = 1 }',
+      '',
+      '[[plugins]]',
+      'name = "sak-llm-apis"',
+      'command = "keep-me"',
+      '',
+    ].join('\n');
+    const generated = [
+      'default_model = "sak-llm-apis/auto"',
+      '',
+      '[[providers]]',
+      'name = "sak-llm-apis"',
+      'kind = "openai"',
+      'base_url = "http://localhost:3001/v1"',
+      'models = ["auto"]',
+    ].join('\n');
+    const merged = renderFile({ path: '/unused', format: 'toml', content: generated }, existing);
+    const lines = merged.split('\n');
+    const firstTable = lines.findIndex(line => line.startsWith('['));
+    expect(lines.slice(0, firstTable)).toContain('default_model = "sak-llm-apis/auto"');
+    expect(lines.slice(0, firstTable)).toContain('config_version = 1');
+    expect(merged.match(/^default_model =/gm)).toHaveLength(1);
+    expect(merged).toContain('[desktop]\nprovider_access = ["deepseek"]');
+    expect(merged).toContain('name        = "deepseek"\nkind        = "openai"');
+    expect(merged).toContain('[[plugins]]\nname = "sak-llm-apis"\ncommand = "keep-me"');
+    expect(merged.match(/^\[\[providers\]\]$/gm)).toHaveLength(2);
+    expect(merged).not.toContain('stale');
+    expect(merged).toContain('base_url = "http://localhost:3001/v1"');
+    expect(renderFile({ path: '/unused', format: 'toml', content: generated }, merged)).toBe(merged);
+  });
+
+  it('creates a timestamped backup before replacing a real file', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sak-llm-apis-cli-'));
+    temporary.push(directory);
+    const target = path.join(directory, 'config.toml');
+    fs.writeFileSync(target, 'user_setting = true\n');
+    const result = applyGeneratedFile({
+      path: target,
+      format: 'toml',
+      content: '# sak-llm-apis:start\nmodel = "auto"\n# sak-llm-apis:end\n',
+    }, false);
+    expect(result.backupPath).toBeTruthy();
+    expect(fs.readFileSync(result.backupPath!, 'utf8')).toBe('user_setting = true\n');
+    expect(fs.readFileSync(target, 'utf8')).toContain('user_setting = true');
+    expect(fs.readFileSync(target, 'utf8')).toContain('model = "auto"');
+  });
+
+  it('does not write in dry-run mode', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sak-llm-apis-cli-'));
+    temporary.push(directory);
+    const target = path.join(directory, 'new.json');
+    const result = applyGeneratedFile({
+      path: target,
+      format: 'json',
+      value: { enabled: true },
+    }, true);
+    expect(result.changed).toBe(true);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+});
