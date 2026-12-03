@@ -273,7 +273,7 @@ function opencode(ctx: GenerateContext): Generation {
           $schema: 'https://opencode.ai/config.json',
           model: `sak-llm-apis/${model.id}`,
           provider: {
-            sak-llm-apis: {
+            'sak-llm-apis': {
               npm: '@ai-sdk/openai-compatible',
               name: "SAK LLM API's",
               options: {
@@ -290,7 +290,7 @@ function opencode(ctx: GenerateContext): Generation {
         format: 'json',
         sensitive: true,
         value: {
-          sak-llm-apis: { type: 'api', key: ctx.apiKey },
+          'sak-llm-apis': { type: 'api', key: ctx.apiKey },
         },
       },
     ],
@@ -426,7 +426,7 @@ function roo(ctx: GenerateContext): Generation {
           providerProfiles: {
             currentApiConfigName: 'sak-llm-apis',
             apiConfigs: {
-              sak-llm-apis: {
+              'sak-llm-apis': {
                 apiProvider: 'openai',
                 openAiBaseUrl: v1Url(ctx.url),
                 openAiApiKey: ctx.apiKey,
@@ -548,7 +548,7 @@ function crush(ctx: GenerateContext): Generation {
           small: { provider: 'sak-llm-apis', model: model.id },
         },
         providers: {
-          sak-llm-apis: {
+          'sak-llm-apis': {
             name: "SAK LLM API's",
             type: 'openai-compat',
             base_url: v1Url(ctx.url),
@@ -685,7 +685,7 @@ function mimo(ctx: GenerateContext): Generation {
       value: {
         $schema: 'https://mimo.xiaomi.com/mimocode/config.json',
         provider: {
-          sak-llm-apis: {
+          'sak-llm-apis': {
             npm: '@ai-sdk/openai-compatible',
             name: "SAK LLM API's",
             options: {
